@@ -41,6 +41,23 @@ Works with any motherboard whose Super I/O chip has a Linux driver:
 
 The `install.sh` script runs `sensors-detect` to automatically probe and load the right driver for your motherboard.
 
+### Gigabyte boards without a kernel fan driver
+
+Some Gigabyte boards use an ITE IT8686E, which the mainline `it87` module does not
+support, so no fans appear in hwmon. `omenfan board` controls them directly:
+
+```bash
+sudo python3 omenfan.pyz board              # show the fan headers
+sudo python3 omenfan.pyz board max          # CPU fan to 100%
+sudo python3 omenfan.pyz board 70           # CPU fan to 70% (40-100)
+sudo python3 omenfan.pyz board max --fan all
+sudo python3 omenfan.pyz board auto         # back to the BIOS curve
+```
+
+Supported: **Z370 AORUS Gaming 5** (CPU_FAN, CPU_OPT, SYS_FAN1-3). Any other board is
+refused. Settings last until reboot. These headers are not shown in the TUI. See the
+safety notes in `omenfan/gigabyte.py` before adding a board.
+
 ### HP OMEN (full EC + WMI support)
 
 Full fan curve editing, performance mode switching, and direct EC register access:

@@ -91,6 +91,9 @@ def main_tui(stdscr, caps, profile, monitor_only):
 
 def entry():
     """CLI entry point."""
+    if sys.argv[1:2] == ["board"]:
+        from .gigabyte import main as board_main
+        sys.exit(board_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(
         prog="omenfan",
         description="Linux fan control and system monitoring TUI"
