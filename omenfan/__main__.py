@@ -3,11 +3,14 @@
 import argparse
 import curses
 import os
+import shutil
 import signal
+import subprocess
 import sys
 
 from . import __version__
 from .detect import detect
+from .direct import DirectFans, fans_main, hold_main
 from .ec import open_ec, ECDummy
 from .fan import FanController, PROFILE_NONE, PROFILE_MAX, PROFILE_AGGRESSIVE
 from .hwmon import restore_all_hwmon_fans
@@ -39,7 +42,7 @@ def dump_ec(caps):
     return 0
 
 
-def main_tui(stdscr, caps, profile, monitor_only):
+def main_tui(stdscr, caps, profile, monitor_only, direct):
     """Curses-wrapped main function."""
     # Open EC
     if monitor_only or caps.ec_method == "none":
@@ -49,6 +52,7 @@ def main_tui(stdscr, caps, profile, monitor_only):
         ec = open_ec(caps.ec_method, caps.ec_base, writable=True)
 
     fan_ctl = None
+    direct.start()
     try:
         # Create fan controller (with hwmon fans for universal support)
         fan_ctl = FanController(
@@ -58,9 +62,9 @@ def main_tui(stdscr, caps, profile, monitor_only):
         )
         if not monitor_only:
             fan_ctl.initialize()
-            if profile == PROFILE_MAX:
+            if profile == PROFILE_MAX and fan_ctl.can_control:
                 fan_ctl.apply_max()
-            elif profile == PROFILE_AGGRESSIVE:
+            elif profile == PROFILE_AGGRESSIVE and fan_ctl.can_control:
                 fan_ctl.profile = PROFILE_AGGRESSIVE
 
         # Install signal handlers for clean fan restore on kill
@@ -76,17 +80,40 @@ def main_tui(stdscr, caps, profile, monitor_only):
         sensors = SensorCollector(caps)
 
         # Run TUI
-        tui = OmenFanTUI(stdscr, ec, caps, fan_ctl, sensors, monitor_only)
+        tui = OmenFanTUI(stdscr, ec, caps, fan_ctl, sensors, monitor_only,
+                         direct=direct)
         if profile == PROFILE_MAX:
             fc = fan_ctl.fan_count
-            tui.set_status(f"FULL SPEED \u2014 all {fc} fans max")
-        elif profile == PROFILE_AGGRESSIVE:
+            if fan_ctl.can_control:
+                tui.set_status(f"FULL SPEED \u2014 all {fc} fans max")
+            elif not monitor_only:
+                tui.set_all_direct(100)
+        elif profile == PROFILE_AGGRESSIVE and fan_ctl.can_control:
             tui.set_status("Aggressive curve active")
         tui.run()
     finally:
+        direct.stop()
         if fan_ctl and not monitor_only:
             fan_ctl.cleanup()
         ec.close()
+
+
+def become_root():
+    """Re-run under sudo, so plain `omenfan` can control fans.
+
+    Returns (staying in monitor-only mode) if sudo is missing or refused.
+    """
+    script = os.path.abspath(sys.argv[0])
+    if (os.path.basename(script) == "__main__.py" or not os.path.isfile(script)
+            or not sys.stdin.isatty() or not shutil.which("sudo")):
+        return
+    print("omenfan needs root to control fans "
+          "(use --monitor-only to skip this, Ctrl-C to only monitor)")
+    try:
+        if subprocess.call(["sudo", "-v"]) == 0:
+            os.execvp("sudo", ["sudo", sys.executable, script] + sys.argv[1:])
+    except (KeyboardInterrupt, OSError):
+        print()
 
 
 def entry():
@@ -94,6 +121,10 @@ def entry():
     if sys.argv[1:2] == ["board"]:
         from .gigabyte import main as board_main
         sys.exit(board_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["fans"]:
+        sys.exit(fans_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["hold"]:
+        sys.exit(hold_main(sys.argv[2:]))
     parser = argparse.ArgumentParser(
         prog="omenfan",
         description="Linux fan control and system monitoring TUI"
@@ -109,6 +140,9 @@ def entry():
     parser.add_argument("--dump-ec", action="store_true",
                         help="Print raw EC register dump and exit")
     args = parser.parse_args()
+
+    if os.geteuid() != 0 and not args.monitor_only and not args.dump_ec:
+        become_root()
 
     # Detect hardware
     caps = detect()
@@ -126,8 +160,11 @@ def entry():
 
     # Auto-enable monitor-only when not root or no control available
     monitor_only = args.monitor_only
+    direct = DirectFans(root=False if args.monitor_only else None)
+    direct.refresh(apply=False)
     has_any_control = (caps.ec_method != "none" or caps.wmi_available
-                       or any(f.can_control for f in caps.hwmon_fans))
+                       or any(f.can_control for f in caps.hwmon_fans)
+                       or bool(direct.fans))
     if os.geteuid() != 0:
         monitor_only = True
     elif not has_any_control:
@@ -139,7 +176,7 @@ def entry():
         elif not has_any_control:
             caps.warnings.insert(0, "No fan control available — monitor-only mode")
 
-    curses.wrapper(lambda stdscr: main_tui(stdscr, caps, profile, monitor_only))
+    curses.wrapper(lambda stdscr: main_tui(stdscr, caps, profile, monitor_only, direct))
 
 
 if __name__ == "__main__":

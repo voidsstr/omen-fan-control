@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from .ec import (ECAccess, ECPortIO, ECDummy, EC_MAPS, ECRegisterMap,
                  ECMS_BASE, find_regmap, is_known_board, _ALL_LAPTOP_BOARDS,
                  _OMEN_DESKTOP_BOARDS)
+from . import gigabyte
 from .hwmon import discover_hwmon_fans
 from .wmi import wmi_available, try_load_acpi_call, probe_wmi_path, wmi_fan_count
 
@@ -214,10 +215,13 @@ def detect() -> SystemCapabilities:
 
     # ── WMI / acpi_call ───────────────────────────────────────────
     try:
-        if not wmi_available():
+        # The WMI paths, the EC address and its registers are HP's. On any other
+        # machine they are someone else's hardware, so never go near them there.
+        is_hp = caps.is_omen or is_known_board(caps.board_name)
+        if is_hp and not wmi_available():
             if os.geteuid() == 0:
                 try_load_acpi_call()
-        caps.wmi_available = wmi_available()
+        caps.wmi_available = is_hp and wmi_available()
         if caps.wmi_available:
             caps.wmi_path = probe_wmi_path() or ""
             if caps.wmi_path:
@@ -233,7 +237,9 @@ def detect() -> SystemCapabilities:
 
     # ── EC ─────────────────────────────────────────────────────────
     try:
-        if os.geteuid() == 0:
+        if not (caps.is_omen or is_known_board(caps.board_name)):
+            pass
+        elif os.geteuid() == 0:
             if caps.is_laptop:
                 # Laptops: prefer ec_sys (standard ACPI EC, 256 bytes)
                 try:
@@ -348,7 +354,10 @@ def detect() -> SystemCapabilities:
         caps.has_hwmon_fans = len(caps.hwmon_fans) > 0
 
         # If no hwmon fans found and we're root, try loading common fan drivers
-        if not caps.has_hwmon_fans and os.geteuid() == 0:
+        # (never on a board gigabyte.py drives: these modules probe the Super I/O
+        # configuration ports, which can hang it)
+        if (not caps.has_hwmon_fans and os.geteuid() == 0
+                and not gigabyte.is_supported()):
             for mod in ("nct6775", "it87", "dell-smm-hwmon", "thinkpad_acpi"):
                 try:
                     subprocess.run(["modprobe", mod],

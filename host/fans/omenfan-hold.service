@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep the fan speeds saved in omenfan applied (motherboard + NVIDIA)
+Documentation=https://github.com/voidsstr/omen-fan-control
+
+[Service]
+ExecStart=/usr/local/bin/omenfan hold
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

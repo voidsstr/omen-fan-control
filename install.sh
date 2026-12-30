@@ -1,5 +1,6 @@
 #!/bin/bash
 # omenfan installer — detects distro, installs dependencies, sets up omenfan.
+# Arguments are fan settings to save, e.g.: sudo ./install.sh cpu=max gpu=max
 set -e
 
 RED='\033[0;31m'
@@ -160,6 +161,27 @@ WRAPPER
     fi
 }
 
+# ── Boards omenfan drives itself ─────────────────────────────
+# sensors-detect and the it87/nct6775 modules probe the Super I/O configuration
+# ports, which can hang these boards. omenfan needs none of them there.
+has_builtin_driver() {
+    (cd "$(dirname "$0")" && $PYTHON -B -c \
+        'import sys; from omenfan.gigabyte import is_supported; sys.exit(not is_supported())')
+}
+
+# ── Boot service: keeps saved fan settings applied ───────────
+install_service() {
+    if ! command -v systemctl >/dev/null 2>&1; then
+        warn "No systemd: saved fan settings will only apply while omenfan runs"
+        return
+    fi
+    install -m 644 "$SCRIPT_DIR/host/fans/omenfan-hold.service" /etc/systemd/system/
+    systemctl daemon-reload
+    systemctl enable omenfan-hold.service
+    systemctl restart omenfan-hold.service
+    info "Boot service omenfan-hold is enabled and running"
+}
+
 # ── Main ─────────────────────────────────────────────────────
 main() {
     echo ""
@@ -170,17 +192,26 @@ main() {
     check_root
     detect_distro
     check_python
-    install_deps
-    load_modules
+    if has_builtin_driver; then
+        info "This board's fans are driven by omenfan itself; skipping sensor probing"
+    else
+        install_deps
+        load_modules
+    fi
     install_omenfan
+    if [ $# -gt 0 ]; then
+        info "Saving fan settings: $*"
+        /usr/local/bin/omenfan fans "$@" || warn "Some fans did not take their setting (see above)"
+    fi
+    install_service
 
     echo ""
     info "Installation complete!"
     echo ""
-    echo "  Run:  sudo omenfan"
+    echo "  Run:  omenfan"
     echo "  Or:   sudo python3 -m omenfan"
     echo ""
-    echo "  Monitor-only (no root):  python3 -m omenfan"
+    echo "  Monitor-only (no root):  omenfan --monitor-only"
     echo ""
 }
 

@@ -113,7 +113,8 @@ class FanController:
     @property
     def fan_count(self):
         """Total number of fans from register map + hwmon."""
-        return len(self.regmap.fan_labels) + len(self.hwmon_fans)
+        own = len(self.regmap.fan_labels) if self._has_ec or self._has_wmi else 0
+        return own + len(self.hwmon_fans)
 
     def initialize(self):
         """Called at startup: detect current state without changing fans."""

@@ -392,7 +392,8 @@ class SensorCollector:
         )
         if r.returncode != 0:
             return None
-        parts = [p.strip() for p in r.stdout.strip().split(",")]
+        # One line per GPU; this panel shows the first
+        parts = [p.strip() for p in r.stdout.strip().split("\n")[0].split(",")]
         if len(parts) < 11:
             return None
         g = GPUMetrics()

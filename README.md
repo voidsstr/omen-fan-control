@@ -55,8 +55,27 @@ sudo python3 omenfan.pyz board auto         # back to the BIOS curve
 ```
 
 Supported: **Z370 AORUS Gaming 5** (CPU_FAN, CPU_OPT, SYS_FAN1-3). Any other board is
-refused. Settings last until reboot. These headers are not shown in the TUI. See the
-safety notes in `omenfan/gigabyte.py` before adding a board.
+refused. `board` changes last until reboot, and a setting saved in the TUI or with
+`omenfan fans` wins over them. See the safety notes in `omenfan/gigabyte.py` before adding a board.
+
+### NVIDIA GPU fans and saved settings
+
+NVIDIA GPU fans are controlled through NVML, part of the driver: no X server or
+Coolbits needed. They appear with the Gigabyte headers above in the **Fan Control**
+panel, each with its own setting: `auto`, `MAX` or a speed (40-100%).
+
+These settings are saved in `/etc/omenfan.json` and stay in force after you quit.
+The `omenfan-hold` service, set up by `install.sh`, applies them at boot and again
+whenever they are lost (after suspend, or when an idle GPU resets). Fans without a
+setting are never touched.
+
+```bash
+omenfan fans                                      # show board and GPU fans
+sudo omenfan fans cpu=max sys2=max 5090=max       # set and save
+sudo omenfan fans gpu=auto                        # all GPUs back to automatic
+sudo ./install.sh cpu=max gpu=max                 # install with settings
+journalctl -u omenfan-hold                        # what the service did
+```
 
 ### HP OMEN (full EC + WMI support)
 
@@ -81,7 +100,7 @@ Full fan curve editing, performance mode switching, and direct EC register acces
 ## Usage
 
 ```
-sudo omenfan [OPTIONS]
+omenfan [OPTIONS]        # asks for your password through sudo; needed to control fans
 
 Options:
   --max             Start with all fans at 100%
@@ -98,6 +117,10 @@ Options:
 | `1` | Balanced profile | HP OMEN (WMI) |
 | `2` | Quiet profile | HP OMEN (WMI) |
 | `3` | Performance profile | HP OMEN (WMI) |
+| `↑` / `↓` | Select a fan | Board or NVIDIA fans |
+| `Space` | Selected fan: max / auto | Board or NVIDIA fans |
+| `←` / `→` | Selected fan: speed -/+10% | Board or NVIDIA fans |
+| `n` | All GPU fans: max / auto | NVIDIA GPU |
 | `4` | Toggle max fan speed | Any controllable fan |
 | `5` | Toggle aggressive temp curve | Any controllable fan |
 | `6` | Enter/exit fan curve editor | HP OMEN (EC curves) |

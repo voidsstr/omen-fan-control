@@ -205,6 +205,13 @@ def find_board(dmi="/sys/class/dmi/id"):
     return BOARDS[name]
 
 
+def is_supported():
+    try:
+        return bool(find_board())
+    except BoardFanError:
+        return False
+
+
 def cpu_temp():
     for h in glob.glob("/sys/class/hwmon/hwmon*"):
         try:

@@ -14,6 +14,7 @@ from .fan import (FanController, FanCurve, PROFILE_NONE, PROFILE_MAX,
                   PROFILE_AGGRESSIVE, MAX_RPM, MAX_TEMP)
 from .sensors import SensorCollector
 from .detect import SystemCapabilities
+from .direct import MIN_PCT
 from .gameservers import GameServerMonitor
 from . import hoststate
 from . import wmi as wmi_mod
@@ -35,13 +36,16 @@ def _trunc(text, width):
 class OmenFanTUI:
     """Main TUI class — consumes sensors and fan controller."""
 
-    def __init__(self, stdscr, ec, caps, fan_ctl, sensors, monitor_only=False):
+    def __init__(self, stdscr, ec, caps, fan_ctl, sensors, monitor_only=False,
+                 direct=None):
         self.scr = stdscr
         self.ec = ec
         self.caps = caps
         self.fan = fan_ctl
         self.sensors = sensors
         self.monitor_only = monitor_only
+        self.direct = direct      # DirectFans: board headers + NVIDIA GPUs
+        self.direct_sel = 0
         self.running = True
         self.rtick = 0
         self.anim = {}
@@ -104,6 +108,62 @@ class OmenFanTUI:
         if not self.monitor_only and self.fan.can_control:
             self.fan.keepalive(self._get_cpu_temp())
 
+    # ── Motherboard and GPU fan settings (saved, kept after quitting) ──
+
+    @property
+    def direct_fans(self):
+        return self.direct.fans if self.direct else []
+
+    def _set_direct(self, fans, value):
+        if not fans:
+            self.set_status("No fans to change")
+            return
+        try:
+            self.direct.set({f.key: value for f in fans})
+        except Exception as e:
+            self.set_status(f"Error: {e}")
+            return
+        names = ", ".join(f.label for f in fans)
+        what = {"auto": "auto", 100: "MAX"}.get(value, f"{value}%")
+        self.set_status(f"{names} \u2192 {what} (saved)")
+
+    def set_all_direct(self, value):
+        self._set_direct([f for f in self.direct_fans
+                          if f.is_gpu or f.rpm > 0 or f.setting is not None], value)
+
+    def _toggle_direct(self, fans):
+        """Everything to max, or back to auto when it already is."""
+        on = fans and all(f.mode == "MAX" for f in fans)
+        self._set_direct(fans, "auto" if on else 100)
+
+    def _direct_input(self, key):
+        """Handle a fan-settings key. True if it was one."""
+        fans = self.direct_fans
+        if not fans or self.edit_mode:
+            return False
+        self.direct_sel = min(self.direct_sel, len(fans) - 1)
+        fan = fans[self.direct_sel]
+        if key == curses.KEY_UP:
+            self.direct_sel = max(0, self.direct_sel - 1)
+        elif key == curses.KEY_DOWN:
+            self.direct_sel = min(len(fans) - 1, self.direct_sel + 1)
+        elif key in (ord(' '), ord('\n'), curses.KEY_ENTER):
+            self._toggle_direct([fan])
+        elif key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+            now = fan.setting if type(fan.setting) is int else fan.pct
+            step = 10 if key == curses.KEY_RIGHT else -10
+            self._set_direct([fan], max(MIN_PCT, min(100, round(now / 10) * 10 + step)))
+        elif key in (ord('n'), ord('N')):
+            self._toggle_direct([f for f in fans if f.is_gpu])
+        elif key == ord('4') and not self.fan.can_control:
+            self._toggle_direct([f for f in fans
+                                 if f.is_gpu or f.rpm > 0 or f.setting is not None])
+        elif key == ord('5') and not self.fan.can_control:
+            self.set_status("No temperature curve for these fans: use max, auto or a speed")
+        else:
+            return False
+        return True
+
     def handle_input(self, key):
         # ESC backs out of a sub-view instead of quitting
         if key == 27 and self.view != "dash":
@@ -163,6 +223,9 @@ class OmenFanTUI:
             return
 
         if self.monitor_only:
+            return
+
+        if self._direct_input(key):
             return
 
         if key == ord('1') and self.fan._has_wmi:
@@ -279,7 +342,7 @@ class OmenFanTUI:
                 else:
                     row = self._draw_narrow(row, mx, fw, h)
 
-                if not self.monitor_only:
+                if not self.monitor_only and self.fan.can_control:
                     row = self._draw_curves(row, mx, fw, h)
 
             # Controls + status (shared)
@@ -329,8 +392,14 @@ class OmenFanTUI:
                 prof_col = C_ALERT
             elif self.fan.profile == PROFILE_AGGRESSIVE:
                 prof_col = C_WARM
+            if not self.fan.can_control and self.direct_fans:
+                active = [f for f in self.direct_fans if f.mode != "auto"]
+                if active and all(f.mode == "MAX" for f in active):
+                    prof, prof_col = "MAX", C_ALERT
+                elif active:
+                    prof, prof_col = "Manual", C_WARM
 
-            if ec:
+            if ec and self.ec.method != "none":
                 info_parts.append((" \u00b7 ", C_DIM))
                 info_parts.append((ec.perf_mode_name, C_DIM))
             info_parts.append((" \u00b7 ", C_DIM))
@@ -405,7 +474,7 @@ class OmenFanTUI:
                                   f"{hoststate.age(self.host.age_sec())}",
                                   C_ALERT))
 
-        if ec:
+        if ec and self.ec.method != "none":
             sub_parts.append((f"HB:{ec.heartbeat:3d}", C_DIM))
 
         sx = mx + 3
@@ -575,6 +644,9 @@ class OmenFanTUI:
         ec = self.sensors.ec
         gpu = self.sensors.gpu
         hwmon_fans = self.sensors.hwmon_fans
+        row = self._draw_direct_panel(row, x, w, max_h)
+        if self.direct_fans and not ec and not hwmon_fans:
+            return row
 
         if not ec and not gpu and not hwmon_fans:
             if self.monitor_only and not self.caps.is_omen:
@@ -618,7 +690,7 @@ class OmenFanTUI:
             suffix = f"{hf.duty_pct}%" if hf.duty_pct >= 0 else ""
             fans.append((hf.label[:8], hf.rpm, suffix, False))
 
-        if gpu and gpu.fan_pct > 0:
+        if gpu and gpu.fan_pct > 0 and not any(f.is_gpu for f in self.direct_fans):
             fans.append(("NV GPU", gpu.fan_pct, f"{gpu.temp_c}\u00b0C", True))
 
         if not fans:
@@ -660,6 +732,33 @@ class OmenFanTUI:
                curses.color_pair(fc) | curses.A_BOLD)
 
         return row + ph
+
+    def _draw_direct_panel(self, row, x, w, max_h):
+        """Board headers and GPUs: selectable, each with its own setting."""
+        fans = self.direct_fans
+        if not fans or row + len(fans) + 2 > max_h - 4:
+            return row
+        _box(self.scr, row, x, len(fans) + 2, w, "Fan Control")
+        bar_w = max(4, w - 34)
+        for i, fan in enumerate(fans):
+            y = row + 1 + i
+            selected = not self.monitor_only and i == self.direct_sel
+            if selected:
+                _s(self.scr, y, x + 1, "\u25b8", curses.color_pair(C_KEY) | curses.A_BOLD)
+            _s(self.scr, y, x + 3, fan.label.replace("RTX ", "")[:11],
+               curses.color_pair(C_KEY if selected else C_DIM))
+            empty = fan.setting is None and fan.rpm == 0
+            mode = "--" if empty else fan.mode
+            col = C_ALERT if fan.error else C_DIM if empty or mode == "auto" else C_ACTIVE
+            _s(self.scr, y, x + 15, f"[{mode:^4}]", curses.color_pair(col) | curses.A_BOLD)
+            if fan.error:
+                _s(self.scr, y, x + 22, fan.error[:max(0, w - 24)],
+                   curses.color_pair(C_ALERT))
+                continue
+            _bar(self.scr, y, x + 22, bar_w, self._ease(f"d_{fan.key}", fan.pct / 100.0), 'fan')
+            text = f"{fan.rpm:5} RPM" if fan.rpm >= 0 else f"{fan.pct:3}% {fan.temp:2}\u00b0C"
+            _s(self.scr, y, x + 23 + bar_w, text, curses.color_pair(C_FMID) | curses.A_BOLD)
+        return row + len(fans) + 2
 
     def _draw_temps_panel(self, row, x, w, max_h):
         """Temperature panel — EC temps if available, else hwmon."""
@@ -1367,7 +1466,15 @@ class OmenFanTUI:
         elif not self.monitor_only:
             if has_wmi:
                 items += [("1", "Bal"), ("2", "Qt"), ("3", "Perf")]
-            items += [("4", "Max"), ("5", "Aggro")]
+            if self.direct_fans and not self.edit_mode:
+                items += [("\u2191\u2193", "Fan"), ("Space", "Max/Auto"),
+                          ("\u2190\u2192", "Speed")]
+                if any(f.is_gpu for f in self.direct_fans):
+                    items.append(("n", "GPUs"))
+            if self.fan.can_control:
+                items += [("4", "Max"), ("5", "Aggro")]
+            elif self.direct_fans:
+                items.append(("4", "All"))
             if self._curves:
                 items += [("6", "Edit"), ("7", "-"), ("8", "+")]
         if self.games.active and self.view != "games":
