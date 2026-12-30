@@ -642,13 +642,13 @@ class OmenFanTUI:
     def _draw_fans_panel(self, row, x, w, max_h):
         """Fan RPM bars with animated braille fan spinner icons."""
         ec = self.sensors.ec
-        gpu = self.sensors.gpu
+        gpus = self.sensors.gpus
         hwmon_fans = self.sensors.hwmon_fans
         row = self._draw_direct_panel(row, x, w, max_h)
         if self.direct_fans and not ec and not hwmon_fans:
             return row
 
-        if not ec and not gpu and not hwmon_fans:
+        if not ec and not gpus and not hwmon_fans:
             if self.monitor_only and not self.caps.is_omen:
                 return row  # No fans to show
             return self._draw_placeholder(row, x, w, "Fans", "No fan data")
@@ -690,8 +690,10 @@ class OmenFanTUI:
             suffix = f"{hf.duty_pct}%" if hf.duty_pct >= 0 else ""
             fans.append((hf.label[:8], hf.rpm, suffix, False))
 
-        if gpu and gpu.fan_pct > 0 and not any(f.is_gpu for f in self.direct_fans):
-            fans.append(("NV GPU", gpu.fan_pct, f"{gpu.temp_c}\u00b0C", True))
+        if not any(f.is_gpu for f in self.direct_fans):
+            for gpu in gpus:
+                if gpu.fan_pct > 0:
+                    fans.append((gpu.label[:8], gpu.fan_pct, "", True))
 
         if not fans:
             return row
@@ -786,10 +788,10 @@ class OmenFanTUI:
                 if len(temps) >= 6:
                     break
 
-        # NVIDIA GPU temp
-        gpu = self.sensors.gpu
-        if gpu and gpu.temp_c > 0:
-            temps.append(("NV GPU", gpu.temp_c))
+        # NVIDIA GPU temps
+        for gpu in self.sensors.gpus:
+            if gpu.temp_c > 0:
+                temps.append((gpu.label[:11], gpu.temp_c))
 
         if not temps:
             return row
@@ -813,19 +815,55 @@ class OmenFanTUI:
         return row + ph
 
     def _draw_gpu_panel(self, row, x, w, max_h):
-        """NVIDIA GPU panel — temp, power, VRAM, clocks, sparklines."""
-        gpu = self.sensors.gpu
-        if not gpu:
+        """Every NVIDIA GPU: a full panel each, or one compact panel if short of rows."""
+        gpus = self.sensors.gpus
+        if not gpus:
             if self.caps.has_nvidia:
                 return self._draw_placeholder(row, x, w, "GPU", "nvidia-smi unavailable")
             return row
+        full = sum(self._gpu_height(g) for g in gpus)
+        # With several cards, leave room for memory and disk below them
+        if len(gpus) > 1 and row + full + 9 > max_h - 4:
+            return self._draw_gpus_compact(row, x, w, max_h, gpus)
+        for gpu in gpus:
+            row = self._draw_one_gpu(row, x, w, max_h, gpu)
+        return row
+
+    def _draw_gpus_compact(self, row, x, w, max_h, gpus):
+        """Two lines per GPU: load, power and temperature, then VRAM."""
+        shown = gpus[:max(0, (max_h - 4 - row - 2) // 2)]
+        if not shown:
+            return row
+        title = "GPUs" if len(shown) == len(gpus) else f"GPUs ({len(shown)} of {len(gpus)})"
+        _box(self.scr, row, x, 2 * len(shown) + 2, w, title)
+        bx, bar_w = x + BAR_COL, max(4, w - BAR_COL - 8)
+        y = row + 1
+        for gpu in shown:
+            _s(self.scr, y, x + 2, gpu.label[:11], curses.color_pair(C_GPU) | curses.A_BOLD)
+            _s(self.scr, y, bx, f"{gpu.util_pct:3d}%  {gpu.power_w:.0f}W  {gpu.temp_c}\u00b0C"
+               [:max(0, w - BAR_COL - 1)], curses.color_pair(C_GPU))
+            _s(self.scr, y + 1, x + 2, "VRAM", curses.color_pair(C_DIM))
+            _bar(self.scr, y + 1, bx, bar_w,
+                 self._ease(f"gpu_vram{gpu.index}", gpu.vram_used_pct / 100.0), 'fan')
+            _s(self.scr, y + 1, bx + bar_w + 1,
+               f"{gpu.vram_used_mb / 1024:.0f}/{gpu.vram_total_mb / 1024:.0f}G",
+               curses.color_pair(C_FMID) | curses.A_BOLD)
+            y += 2
+        return y + 1
+
+    def _gpu_height(self, gpu):
+        # name + util + power + vram + clocks = 5 content rows + 2 border
+        return 7 + (len(self.sensors.hist_gpu_usage.get(gpu.index, ())) > 2)
+
+    def _draw_one_gpu(self, row, x, w, max_h, gpu):
+        """One GPU — load, power, VRAM, clocks, sparkline."""
         if row + 6 > max_h - 4:
             return row
 
-        has_spark = len(self.sensors.hist_gpu_usage) > 2
-        # name + util + power + vram + clocks = 5 content rows + 2 border
-        ph = 7 + (1 if has_spark else 0)
-        _box(self.scr, row, x, ph, w, "GPU")
+        ph = self._gpu_height(gpu)
+        has_spark = ph > 7
+        _box(self.scr, row, x, ph, w,
+             "GPU" if len(self.sensors.gpus) == 1 else f"GPU {gpu.index}")
         y = row + 1
         bx = x + BAR_COL
         bar_w = w - BAR_COL - 8
@@ -838,7 +876,7 @@ class OmenFanTUI:
         y += 1
 
         # Utilization
-        frac = self._ease("gpu_util", gpu.util_pct / 100.0)
+        frac = self._ease(f"gpu_util{gpu.index}", gpu.util_pct / 100.0)
         _s(self.scr, y, x + 2, "Util", curses.color_pair(C_DIM))
         _bar(self.scr, y, bx, max(4, bar_w), frac, 'temp')
         _s(self.scr, y, bx + max(4, bar_w) + 1, f"{gpu.util_pct:3d}%",
@@ -846,8 +884,8 @@ class OmenFanTUI:
         y += 1
 
         # Power
-        max_power = 575.0  # RTX 5090 TDP
-        pfrac = self._ease("gpu_pwr", gpu.power_w / max_power)
+        max_power = gpu.power_limit_w or 575.0
+        pfrac = self._ease(f"gpu_pwr{gpu.index}", min(1.0, gpu.power_w / max_power))
         _s(self.scr, y, x + 2, "Pwr ", curses.color_pair(C_DIM))
         _bar(self.scr, y, bx, max(4, bar_w), pfrac, 'temp')
         _s(self.scr, y, bx + max(4, bar_w) + 1, f"{gpu.power_w:5.0f}W",
@@ -855,7 +893,7 @@ class OmenFanTUI:
         y += 1
 
         # VRAM
-        vfrac = self._ease("gpu_vram", gpu.vram_used_pct / 100.0)
+        vfrac = self._ease(f"gpu_vram{gpu.index}", gpu.vram_used_pct / 100.0)
         used_gb = gpu.vram_used_mb / 1024
         total_gb = gpu.vram_total_mb / 1024
         _s(self.scr, y, x + 2, "VRAM", curses.color_pair(C_DIM))
@@ -877,7 +915,8 @@ class OmenFanTUI:
             sk_w = w - BAR_COL - 2
             if sk_w > 8:
                 _s(self.scr, y, x + 2, "use ", curses.color_pair(C_DIM) | curses.A_DIM)
-                _spark(self.scr, y, bx, sk_w, self.sensors.hist_gpu_usage, 100)
+                _spark(self.scr, y, bx, sk_w,
+                       self.sensors.hist_gpu_usage[gpu.index], 100)
 
         return row + ph
 

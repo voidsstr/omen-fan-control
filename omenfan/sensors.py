@@ -52,11 +52,14 @@ class MemoryMetrics:
 
 @dataclass
 class GPUMetrics:
+    index: int = 0
     name: str = ""
+    label: str = ""             # short and unique: "5090", "4080 SUPER", "3090 #1"
     temp_c: int = 0
     fan_pct: int = 0
     util_pct: int = 0
     power_w: float = 0.0
+    power_limit_w: float = 0.0
     vram_used_mb: int = 0
     vram_total_mb: int = 0
     clock_core_mhz: int = 0
@@ -165,6 +168,36 @@ class SystemInfo:
     ram_gb: float = 0.0
 
 
+def _parse_gpus(text):
+    """GPUMetrics per line of nvidia-smi output; "[N/A]" fields become 0."""
+    def num(value):
+        try:
+            return float(value)
+        except ValueError:
+            return 0.0
+
+    gpus = []
+    for line in text.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) != 13 or not p[0].isdigit():
+            continue
+        g = GPUMetrics(index=int(p[0]), name=p[1])
+        g.temp_c, g.fan_pct, g.util_pct = (int(num(v)) for v in p[2:5])
+        g.power_w, g.power_limit_w = num(p[5]), num(p[6])
+        g.vram_used_mb, g.vram_total_mb = int(num(p[7])), int(num(p[8]))
+        g.clock_core_mhz, g.clock_mem_mhz = int(num(p[9])), int(num(p[10]))
+        g.pstate, g.driver_version = p[11], p[12]
+        g.label = g.name
+        for word in ("NVIDIA ", "GeForce ", "RTX "):
+            g.label = g.label.replace(word, "")
+        gpus.append(g)
+    names = [g.label for g in gpus]
+    for g in gpus:
+        if names.count(g.label) > 1:
+            g.label = f"{g.label[:7]} #{g.index}"
+    return gpus
+
+
 class SensorCollector:
     """Collects all system metrics. Each sensor independently try/excepted."""
 
@@ -190,8 +223,7 @@ class SensorCollector:
         # History deques
         self.hist_cpu_temp = deque(maxlen=60)
         self.hist_cpu_usage = deque(maxlen=60)
-        self.hist_gpu_temp = deque(maxlen=60)
-        self.hist_gpu_usage = deque(maxlen=60)
+        self.hist_gpu_usage = {}  # GPU index -> deque
         self.hist_mem_pct = deque(maxlen=60)
         self.hist_disk_read = deque(maxlen=60)
         self.hist_disk_write = deque(maxlen=60)
@@ -201,7 +233,7 @@ class SensorCollector:
         # Latest data
         self.cpu = None
         self.memory = None
-        self.gpu = None
+        self.gpus = []            # list[GPUMetrics], every NVIDIA GPU
         self.disks = []
         self.disk_io = None
         self.net_interfaces = []
@@ -229,7 +261,7 @@ class SensorCollector:
         """Refresh all sensors. Call once per second."""
         self.cpu = self._try("cpu", self._read_cpu)
         self.memory = self._try("memory", self._read_memory)
-        self.gpu = self._try("gpu", self._read_gpu) if self.caps.has_nvidia else None
+        self.gpus = (self._try("gpu", self._read_gpus) or []) if self.caps.has_nvidia else []
         self.disks = self._try("disks", self._read_disks) or []
         self.disk_io = self._try("disk_io", self._read_disk_io)
         self.net_interfaces = self._try("net", self._read_net) or []
@@ -256,10 +288,8 @@ class SensorCollector:
             self.hist_cpu_temp.append(self.ec.cpu_temp)
         if self.cpu:
             self.hist_cpu_usage.append(self.cpu.usage_pct)
-        if self.gpu:
-            if self.gpu.temp_c > 0:
-                self.hist_gpu_temp.append(self.gpu.temp_c)
-            self.hist_gpu_usage.append(self.gpu.util_pct)
+        for g in self.gpus:
+            self.hist_gpu_usage.setdefault(g.index, deque(maxlen=60)).append(g.util_pct)
         if self.memory:
             self.hist_mem_pct.append(self.memory.used_pct)
         if self.disk_io:
@@ -380,38 +410,21 @@ class SensorCollector:
         m.swap_cached_kb = info.get("SwapCached", 0)
         return m
 
-    def _read_gpu(self):
-        """Read NVIDIA GPU metrics via nvidia-smi."""
+    def _read_gpus(self):
+        """Read metrics for every NVIDIA GPU via nvidia-smi, one line per GPU."""
         r = subprocess.run(
             ["nvidia-smi",
-             "--query-gpu=name,temperature.gpu,fan.speed,utilization.gpu,"
-             "power.draw,memory.used,memory.total,clocks.current.graphics,"
-             "clocks.current.memory,pstate,driver_version",
+             "--query-gpu=index,name,temperature.gpu,fan.speed,utilization.gpu,"
+             "power.draw,power.limit,memory.used,memory.total,"
+             "clocks.current.graphics,clocks.current.memory,pstate,driver_version",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=3
         )
-        if r.returncode != 0:
-            return None
-        # One line per GPU; this panel shows the first
-        parts = [p.strip() for p in r.stdout.strip().split("\n")[0].split(",")]
-        if len(parts) < 11:
-            return None
-        g = GPUMetrics()
-        g.name = parts[0]
-        g.temp_c = int(parts[1]) if parts[1].isdigit() else 0
-        g.fan_pct = int(parts[2]) if parts[2].isdigit() else 0
-        g.util_pct = int(parts[3]) if parts[3].isdigit() else 0
-        try:
-            g.power_w = float(parts[4])
-        except ValueError:
-            pass
-        g.vram_used_mb = int(parts[5]) if parts[5].isdigit() else 0
-        g.vram_total_mb = int(parts[6]) if parts[6].isdigit() else 0
-        g.clock_core_mhz = int(parts[7]) if parts[7].isdigit() else 0
-        g.clock_mem_mhz = int(parts[8]) if parts[8].isdigit() else 0
-        g.pstate = parts[9]
-        g.driver_version = parts[10]
-        return g
+        # One failed card makes nvidia-smi exit non-zero but still list the rest
+        gpus = _parse_gpus(r.stdout)
+        if r.returncode != 0 and not gpus:
+            raise RuntimeError("nvidia-smi failed")
+        return gpus
 
     def _read_disks(self):
         """Read disk usage via os.statvfs for mounted partitions."""
