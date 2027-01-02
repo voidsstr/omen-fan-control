@@ -16,6 +16,7 @@ from .sensors import SensorCollector
 from .detect import SystemCapabilities
 from .direct import MIN_PCT
 from .gameservers import GameServerMonitor
+from . import duties as duties_mod
 from . import hoststate
 from . import wmi as wmi_mod
 
@@ -62,7 +63,7 @@ class OmenFanTUI:
         # Game server monitor (polls on its own thread; empty on a machine
         # that isn't hosting any)
         self.games = GameServerMonitor()
-        self.view = "dash"        # "dash" | "games"
+        self.view = "dash"        # "dash" | "games" | "host" | "duties"
         self.games_scroll = 0
 
         # Fleet host status from retro-agent's login-screen collector, when
@@ -70,6 +71,9 @@ class OmenFanTUI:
         self.host = hoststate.HostState()
         self.host.refresh()
         self.host_scroll = 0
+
+        # Local AI work and this machine's own services (own thread)
+        self.duties = duties_mod.DutyMonitor()
 
         # Cached curves
         # Map standard perf_mode (0=Quiet, 1=Balanced, 3=Performance) to
@@ -196,7 +200,15 @@ class OmenFanTUI:
             self.host_scroll = 0
             return
 
-        if self.view == "host":
+        if key in (ord('a'), ord('A')):
+            if not self.duties.active:
+                self.set_status("No AI work or other duties on this machine")
+                return
+            self.view = "duties" if self.view != "duties" else "dash"
+            self.host_scroll = 0
+            return
+
+        if self.view in ("host", "duties"):
             if key in (curses.KEY_DOWN, ord('j')):
                 self.host_scroll += 1
             elif key in (curses.KEY_UP, ord('k')):
@@ -333,6 +345,10 @@ class OmenFanTUI:
                 row = self._draw_games_page(row, mx, fw, h)
             elif self.view == "host":
                 row = self._draw_host_page(row, mx, fw, h)
+            elif self.view == "duties":
+                row = self._draw_panels_page(
+                    row, mx, fw, h, duties_mod.panels(self.duties.snapshot()),
+                    "AI Work & Duties", "nothing running on this machine")
             else:
                 # Choose layout
                 if fw >= 118:
@@ -503,6 +519,7 @@ class OmenFanTUI:
         # Left column: CPU + Network
         row_l = row
         row_l = self._draw_cpu_panel(row_l, lx, col_w, max_h)
+        row_l = self._draw_duties_panel(row_l, lx, col_w, max_h)
         row_l = self._draw_net_panel(row_l, lx, col_w, max_h)
         row_l = self._draw_gameservers_panel(row_l, lx, col_w, max_h)
 
@@ -532,6 +549,7 @@ class OmenFanTUI:
 
         row_l = row
         row_l = self._draw_cpu_panel(row_l, lx, lw, max_h)
+        row_l = self._draw_duties_panel(row_l, lx, lw, max_h)
         row_l = self._draw_temps_panel(row_l, lx, lw, max_h)
         row_l = self._draw_net_panel(row_l, lx, lw, max_h)
         row_l = self._draw_gameservers_panel(row_l, lx, lw, max_h)
@@ -551,6 +569,7 @@ class OmenFanTUI:
     def _draw_narrow(self, row, mx, fw, max_h):
         """Single-column stacked layout."""
         row = self._draw_cpu_panel(row, mx, fw, max_h)
+        row = self._draw_duties_panel(row, mx, fw, max_h)
         row = self._draw_fans_panel(row, mx, fw, max_h)
         row = self._draw_temps_panel(row, mx, fw, max_h)
         row = self._draw_gpu_panel(row, mx, fw, max_h)
@@ -1351,7 +1370,19 @@ class OmenFanTUI:
         """Compact fleet-host summary — one line per login-wall section."""
         if not self.host.active or w < 30:
             return row
-        rows = hoststate.summary(self.host)
+        return self._draw_summary_panel(
+            row, x, w, max_h, hoststate.summary(self.host),
+            "Fleet Host" + self._host_title_suffix(), "f")
+
+    def _draw_duties_panel(self, row, x, w, max_h):
+        """Local AI work and this machine's services, one or two lines each."""
+        if w < 30:
+            return row
+        return self._draw_summary_panel(
+            row, x, w, max_h, duties_mod.summary(self.duties.snapshot()),
+            "AI Work & Duties", "a")
+
+    def _draw_summary_panel(self, row, x, w, max_h, rows, title, key):
         if not rows:
             return row
         avail = (max_h - 4) - row
@@ -1359,26 +1390,29 @@ class OmenFanTUI:
             return row
         shown = rows[:avail - 2]
         ph = len(shown) + 2
-        _box(self.scr, row, x, ph, w,
-             "Fleet Host" + self._host_title_suffix())
+        _box(self.scr, row, x, ph, w, title)
         for i, segs in enumerate(shown):
             self._draw_segments(row + 1 + i, x + 2, w - 4, segs)
         if len(shown) < len(rows) or w >= 44:
-            hint = " f: details "
+            hint = f" {key}: details "
             _s(self.scr, row + ph - 1, x + w - len(hint) - 2, hint,
                curses.color_pair(C_DIM) | curses.A_DIM)
         return row + ph
 
     def _draw_host_page(self, row, mx, fw, max_h):
         """Full-screen view of every panel on the fleet login wall."""
+        return self._draw_panels_page(
+            row, mx, fw, max_h, hoststate.build_all(self.host), "Fleet Host",
+            self.host.error or "no host status published")
+
+    def _draw_panels_page(self, row, mx, fw, max_h, panels, name, empty):
+        """Full-screen, scrollable (title, rows) panels in columns."""
         body_h = (max_h - 2) - row
         if body_h < 4:
             return row
-        panels = hoststate.build_all(self.host)
         if not panels:
-            _box(self.scr, row, mx, 3, fw, "Fleet Host")
-            _s(self.scr, row + 1, mx + 2,
-               self.host.error or "no host status published",
+            _box(self.scr, row, mx, 3, fw, name)
+            _s(self.scr, row + 1, mx + 2, empty,
                curses.color_pair(C_DIM) | curses.A_DIM)
             return row + 3
 
@@ -1502,6 +1536,8 @@ class OmenFanTUI:
             items += [("↑↓", "Scroll"), ("g", "Dashboard")]
         elif self.view == "host":
             items += [("↑↓", "Scroll"), ("f", "Dashboard")]
+        elif self.view == "duties":
+            items += [("↑↓", "Scroll"), ("a", "Dashboard")]
         elif not self.monitor_only:
             if has_wmi:
                 items += [("1", "Bal"), ("2", "Qt"), ("3", "Perf")]
@@ -1520,6 +1556,8 @@ class OmenFanTUI:
             items.append(("g", "Servers"))
         if self.host.active and self.view != "host":
             items.append(("f", "Fleet"))
+        if self.duties.active and self.view != "duties":
+            items.append(("a", "AI work"))
         items.append(("q", "Quit"))
         for key, desc in items:
             _s(self.scr, row, cx, key,
@@ -1560,6 +1598,7 @@ class OmenFanTUI:
         curses.curs_set(0)
         init_colors()
         self.games.start()
+        self.duties.start()
 
         last_read = 0
         while self.running:
@@ -1578,3 +1617,4 @@ class OmenFanTUI:
                     self.handle_input(k2)
 
         self.games.stop()
+        self.duties.stop()

@@ -95,6 +95,7 @@ Full fan curve editing, performance mode switching, and direct EC register acces
 - **Graceful degradation** — Runs as system monitor without root. Each sensor independently try/excepted.
 - **Game server monitoring** — Auto-detects game servers hosted on the machine and live-updates player counts, map, mod/game mode and the full roster with score and ping. See [Game Servers](#game-servers).
 - **Fleet host status** — On a retro-agent host, shows everything the login-screen status wall shows: fleet boxes, services, PXE, remote sessions, AI agents, the favourites agent, the game-server watchdog and web sites. See [Fleet Host](#fleet-host).
+- **AI work and host duties** — Shows what local AI is doing on this machine and which of its own services are up. See [AI Work & Duties](#ai-work--duties).
 - **Zero dependencies** — Pure Python 3.8+ stdlib. No pip packages.
 
 ## Usage
@@ -128,6 +129,7 @@ Options:
 | Arrow keys | Navigate/adjust curve points | Edit mode |
 | `g` | Game server view (in/out) | Hosted game servers detected |
 | `f` | Fleet host view (in/out) | retro-agent dashboard collector running |
+| `a` | AI work and duties view (in/out) | Services installed on this machine |
 | `q` / `Esc` | Quit (restores fans) | |
 
 ## Game Servers
@@ -228,6 +230,24 @@ unknown, `⋯` stale, `▲` warn, `‖` blocked, `✕` failed. Only the last thr
 are faults — a powered-down fleet box is `○`, not red. When the collector's
 sample is more than 15s old the header says `host data stale`.
 
+## AI Work & Duties
+
+The dashboard's **AI Work & Duties** panel lists the services installed on this
+machine by hand: real unit files in `/etc/systemd/system` and
+`~/.config/systemd/user`, not the distribution's. One that is enabled but not
+running shows as `✕ down`; one that is switched off is left out. `a` opens the
+full view.
+
+Two kinds of AI service get live detail:
+
+| Service | Shows |
+|---------|-------|
+| llama.cpp `llama-server` | requests in progress and slots, callers, replies and tokens today, last reply's speed, model |
+| Image generation with stable-diffusion.cpp | the prompt being drawn and for how long, callers, images today, time per image, model |
+
+Counts come from the service's journal since midnight; a unit counts as image
+generation when its name contains `image-gen`. Nothing is sent off the machine.
+
 ## Crash Recovery
 
 `host/crash-recovery/` reopens a pinned list of Claude Code sessions after the
@@ -272,6 +292,7 @@ omenfan/
 ├── fan.py          # Fan controller (EC + WMI + hwmon backends)
 ├── gameservers.py  # Live game server queries (A2S, Quake, GameSpy, Torque)
 ├── hoststate.py    # Fleet host panels from retro-agent's dashboard collector
+├── duties.py       # Local AI work and this machine's own services
 ├── tui.py          # TUI rendering and input
 ├── widgets.py      # Braille bars, sparklines, fan icons
 └── theme.py        # Color scheme
